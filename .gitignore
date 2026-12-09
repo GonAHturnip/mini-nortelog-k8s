@@ -1,0 +1,7 @@
+# Credenciales reales
+.env
+
+# Kubeconfig (el de k3d contiene credenciales de administrador)
+kubeconfig
+*.kubeconfig
+.kube/
