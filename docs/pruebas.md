@@ -98,3 +98,61 @@ peticiones, cada uno de los 3 Pods atendió exactamente 4. El orden no es
 estricto, pero la carga queda repartida de forma uniforme. Esta prueba se hace
 a través del Ingress y no con `kubectl port-forward`, porque este último se
 queda siempre con un único Pod y no demostraría nada.
+
+## Prueba 3: escalado
+
+**Objetivo:** comprobar que el número de réplicas de Envíos se cambia con un
+solo comando, subiendo de 3 a 5 y bajando después a 2.
+
+**Comandos:**
+
+```bash
+kubectl -n mini-nortelog scale deployment envios --replicas=5
+kubectl -n mini-nortelog get pods -l app=envios
+kubectl -n mini-nortelog get pods -l app=envios
+kubectl -n mini-nortelog scale deployment envios --replicas=2
+kubectl -n mini-nortelog get pods -l app=envios
+```
+
+**Salida:**
+
+```
+$ kubectl -n mini-nortelog scale deployment envios --replicas=5
+deployment.apps/envios scaled
+
+$ kubectl -n mini-nortelog get pods -l app=envios
+NAME                      READY   STATUS    RESTARTS        AGE
+envios-746cff867d-7zh5x   0/1     Running   0               3s
+envios-746cff867d-974jr   1/1     Running   0               22h
+envios-746cff867d-cs2m9   1/1     Running   1 (3h15m ago)   26h
+envios-746cff867d-q7gtj   0/1     Running   0               3s
+envios-746cff867d-qbrwk   1/1     Running   2               26h
+
+$ kubectl -n mini-nortelog get pods -l app=envios
+NAME                      READY   STATUS    RESTARTS        AGE
+envios-746cff867d-7zh5x   1/1     Running   0               58s
+envios-746cff867d-974jr   1/1     Running   0               22h
+envios-746cff867d-cs2m9   1/1     Running   1 (3h16m ago)   26h
+envios-746cff867d-q7gtj   1/1     Running   0               58s
+envios-746cff867d-qbrwk   1/1     Running   2               26h
+
+$ kubectl -n mini-nortelog scale deployment envios --replicas=2
+deployment.apps/envios scaled
+
+$ kubectl -n mini-nortelog get pods -l app=envios
+NAME                      READY   STATUS    RESTARTS   AGE
+envios-746cff867d-974jr   1/1     Running   0          22h
+envios-746cff867d-qbrwk   1/1     Running   2          26h
+```
+
+**Explicación:** el Deployment `envios` se creó con 3 réplicas. Al pedir 5,
+Kubernetes creó 2 Pods nuevos (`7zh5x` y `q7gtj`) y los dejó sin tocar los
+tres existentes. A los 3 segundos los nuevos aparecían como `0/1 Running`:
+el contenedor ya estaba en marcha, pero aún no había superado la
+`readinessProbe`, por lo que el Service no les enviaba tráfico. En la
+consulta siguiente ya estaban en `1/1`. Al bajar a 2, el controlador eligió
+qué Pods eliminar: desaparecieron los dos nuevos y también `cs2m9`, y se
+quedaron `974jr` y `qbrwk`. Este escalado se hizo con `kubectl scale`, un
+cambio manual que deja el clúster distinto de lo que declara
+`k8s/envios/deployment.yaml` (3 réplicas). Un nuevo `kubectl apply -k k8s`
+lo devuelve al estado declarado en Git.
