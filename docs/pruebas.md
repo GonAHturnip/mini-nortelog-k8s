@@ -632,3 +632,69 @@ postgres-8dc5866d4-wfk76   1/1     Running   0          83s   10.42.1.42   k3d-m
 monta el mismo PVC. Los datos no están en el sistema de ficheros del Pod, sino
 en la carpeta del PV dentro del nodo `server-0`, que el Pod nuevo vuelve a
 montar. El Pod nuevo arrancó en el mismo nodo porque el PV está atado a él.
+
+### Nivel b) `make stop` y `make start`
+
+Antes de parar se anotó el volumen de Docker que guarda `/var/lib/rancher/k3s`
+en el nodo `server-0`:
+
+```bash
+docker inspect k3d-mini-nortelog-server-0 --format '{{range .Mounts}}{{.Name}}  {{.Destination}}{{"\n"}}{{end}}'
+make stop
+make start
+kubectl get nodes
+kubectl -n mini-nortelog get pods -o wide
+kubectl -n mini-nortelog exec deploy/postgres -- sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT * FROM envios;"'
+docker inspect k3d-mini-nortelog-server-0 --format '{{range .Mounts}}{{.Name}}  {{.Destination}}{{"\n"}}{{end}}'
+```
+
+```
+$ docker inspect ... (antes)
+k3d-mini-nortelog-images  /k3d/images
+d556d408...  /var/lib/cni
+77b96053...  /var/lib/kubelet
+f5c636b27b215583273cd25095f770680f821028d724fc78eac5f6dfdc857b1f  /var/lib/rancher/k3s
+650a86a9...  /var/log
+
+$ make stop
+k3d cluster stop mini-nortelog
+INFO[0015] Stopped cluster 'mini-nortelog'
+
+$ make start
+k3d cluster start mini-nortelog
+[...]
+INFO[0027] Started cluster 'mini-nortelog'
+
+$ kubectl get nodes
+NAME                         STATUS   ROLES           AGE     VERSION
+k3d-mini-nortelog-agent-0    Ready    <none>          6d23h   v1.35.5+k3s1
+k3d-mini-nortelog-agent-1    Ready    <none>          6d23h   v1.35.5+k3s1
+k3d-mini-nortelog-server-0   Ready    control-plane   6d23h   v1.35.5+k3s1
+
+$ kubectl -n mini-nortelog get pods -o wide
+[...]
+postgres-8dc5866d4-929kf   1/1     Running   0   2m40s   10.42.1.43   k3d-mini-nortelog-server-0
+[...]
+
+ id | destino |   estado   
+----+---------+------------
+  1 | Madrid  | en reparto
+  2 | Bilbao  | entregado
+  3 | Sevilla | en almacén
+(3 rows)
+
+$ docker inspect ... (después)
+[...]
+f5c636b27b215583273cd25095f770680f821028d724fc78eac5f6dfdc857b1f  /var/lib/rancher/k3s
+[...]
+```
+
+**Resultado:** los datos sobreviven.
+
+**Explicación:** `make stop` (`k3d cluster stop`) para los contenedores de los
+nodos pero **no los borra**. Su volumen de Docker `/var/lib/rancher/k3s`, que
+contiene la carpeta del PVC, sigue siendo el mismo antes y después (mismo
+nombre, `f5c636b2...`). Al arrancar, el nodo vuelve a montarlo y
+PostgreSQL encuentra sus datos. El Pod de PostgreSQL que responde después
+(`929kf`) no es el de antes (`wfk76`); no se ha comprobado por qué se recreó,
+pero usa el mismo PVC y por eso ve los mismos datos.
