@@ -535,3 +535,100 @@ se reinició en `agent-1` fue `svclb-traefik`, que pertenece al nodo.
    aparece en nuestros manifiestos porque la gestiona K3s.
 4. Un solo `server` implica un solo plano de control: si cae ese nodo, el
    clúster no puede reaccionar. No se ha probado.
+
+## Prueba 6: persistencia en tres niveles
+
+**Objetivo:** comprobar si los datos de PostgreSQL sobreviven a tres
+situaciones cada vez más destructivas, y explicar dónde se guardan realmente.
+
+### Preparación: tabla de prueba
+
+```bash
+kubectl -n mini-nortelog exec -i deploy/postgres -- sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' << 'SQL'
+CREATE TABLE envios (
+  id serial PRIMARY KEY,
+  destino text,
+  estado text
+);
+INSERT INTO envios (destino, estado) VALUES
+  ('Madrid', 'en reparto'),
+  ('Bilbao', 'entregado'),
+  ('Sevilla', 'en almacén');
+SQL
+kubectl -n mini-nortelog exec deploy/postgres -- sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT * FROM envios;"'
+```
+
+```
+CREATE TABLE
+INSERT 0 3
+ id | destino |   estado   
+----+---------+------------
+  1 | Madrid  | en reparto
+  2 | Bilbao  | entregado
+  3 | Sevilla | en almacén
+(3 rows)
+```
+
+### Dónde guarda los datos `local-path`
+
+```bash
+kubectl get pv -o yaml | grep -B1 -A4 "hostPath:\|local:"
+docker exec k3d-mini-nortelog-server-0 ls /var/lib/rancher/k3s/storage
+docker inspect k3d-mini-nortelog-server-0 --format '{{range .Mounts}}{{.Type}} {{.Destination}}{{"\n"}}{{end}}'
+```
+
+```
+    local:
+      path: /var/lib/rancher/k3s/storage/pvc-74006cc2-78ee-4a54-ba53-b622341e8877_mini-nortelog_postgres-data
+
+pvc-74006cc2-78ee-4a54-ba53-b622341e8877_mini-nortelog_postgres-data
+
+volume /var/lib/rancher/k3s
+volume /var/log
+volume /k3d/images
+volume /var/lib/cni
+volume /var/lib/kubelet
+```
+
+El disco del PVC es una **carpeta dentro del nodo** `server-0`, en
+`/var/lib/rancher/k3s/storage/`. Esa ruta cae dentro de `/var/lib/rancher/k3s`,
+que está montado como un **volumen de Docker** del contenedor del nodo. El
+PV tiene además afinidad con ese nodo, por lo que PostgreSQL solo puede
+ejecutarse en `server-0`.
+
+### Nivel a) Borrar el Pod de PostgreSQL
+
+```bash
+kubectl -n mini-nortelog get pods -l app=postgres
+kubectl -n mini-nortelog delete pod postgres-8dc5866d4-db99s
+kubectl -n mini-nortelog rollout status deployment/postgres
+kubectl -n mini-nortelog get pods -l app=postgres -o wide
+kubectl -n mini-nortelog exec deploy/postgres -- sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT * FROM envios;"'
+```
+
+```
+NAME                       READY   STATUS    RESTARTS      AGE
+postgres-8dc5866d4-db99s   1/1     Running   1 (77m ago)   23h
+
+pod "postgres-8dc5866d4-db99s" deleted from mini-nortelog namespace
+
+Waiting for deployment "postgres" rollout to finish: 0 of 1 updated replicas are available...
+deployment "postgres" successfully rolled out
+
+NAME                       READY   STATUS    RESTARTS   AGE   IP           NODE
+postgres-8dc5866d4-wfk76   1/1     Running   0          83s   10.42.1.42   k3d-mini-nortelog-server-0
+
+ id | destino |   estado   
+----+---------+------------
+  1 | Madrid  | en reparto
+  2 | Bilbao  | entregado
+  3 | Sevilla | en almacén
+(3 rows)
+```
+
+**Resultado:** los datos sobreviven.
+
+**Explicación:** al borrar el Pod, el Deployment crea otro (`wfk76`), que
+monta el mismo PVC. Los datos no están en el sistema de ficheros del Pod, sino
+en la carpeta del PV dentro del nodo `server-0`, que el Pod nuevo vuelve a
+montar. El Pod nuevo arrancó en el mismo nodo porque el PV está atado a él.
