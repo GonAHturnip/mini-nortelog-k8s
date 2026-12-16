@@ -698,3 +698,134 @@ nombre, `f5c636b2...`). Al arrancar, el nodo vuelve a montarlo y
 PostgreSQL encuentra sus datos. El Pod de PostgreSQL que responde después
 (`929kf`) no es el de antes (`wfk76`); no se ha comprobado por qué se recreó,
 pero usa el mismo PVC y por eso ve los mismos datos.
+
+### Nivel c) `make destroy` y recrear el clúster
+
+Antes de destruir se guardó la lista de volúmenes de Docker (69), los volúmenes
+de cada nodo y el PVC/PV actuales:
+
+```bash
+docker volume ls -q | sort > /tmp/volumenes-antes.txt
+for n in server-0 agent-0 agent-1; do
+  echo "== $n"
+  docker inspect k3d-mini-nortelog-$n --format '{{range .Mounts}}{{.Name}}  {{.Destination}}{{"\n"}}{{end}}'
+done
+kubectl -n mini-nortelog get pvc
+kubectl get pv
+make destroy
+docker volume ls -q | sort > /tmp/volumenes-despues.txt
+diff /tmp/volumenes-antes.txt /tmp/volumenes-despues.txt
+time make cluster secret deploy test
+kubectl -n mini-nortelog get pods -o wide
+kubectl -n mini-nortelog get pvc
+kubectl get pv
+kubectl -n mini-nortelog exec deploy/postgres -- sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT * FROM envios;"'
+```
+
+```
+== server-0
+k3d-mini-nortelog-images  /k3d/images
+d556d408...  /var/lib/cni
+77b96053...  /var/lib/kubelet
+f5c636b27b215583273cd25095f770680f821028d724fc78eac5f6dfdc857b1f  /var/lib/rancher/k3s
+650a86a9...  /var/log
+[... agent-0 y agent-1 con 4 volúmenes anónimos cada uno ...]
+
+NAME            STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+postgres-data   Bound    pvc-74006cc2-78ee-4a54-ba53-b622341e8877   1Gi        RWO            local-path     2d2h
+NAME                                       CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS   CLAIM
+pvc-74006cc2-78ee-4a54-ba53-b622341e8877   1Gi        RWO            Delete           Bound    mini-nortelog/postgres-data
+
+$ make destroy
+INFO[0000] Deleting cluster 'mini-nortelog'
+INFO[0004] Deleting cluster network 'k3d-mini-nortelog'
+INFO[0004] Deleting 1 attached volumes...
+INFO[0004] Successfully deleted cluster mini-nortelog!
+
+$ diff /tmp/volumenes-antes.txt /tmp/volumenes-despues.txt
+3,5d2
+< 20c770043ed89c168d8460777d5275f9d4d5bb50efaa52a1e974b4a4dc633771
+< 3a88b695b5c1ce4f97e0121a38c8d7b1aff5bf5264588bcab32bb4b3bf7c87e3
+< 3df93ed9519892220922c9e2d7ad0e3c287466675741dfdfc956e31285fc6650
+9d5
+< 59b436479a310a6b554ed36902bcde9f8625d84ae299f745d8a436385b856d39
+12d7
+< 650a86a9568946ece2732f05db454f6f22ee4bac59f1f5a78609d9aa8bd37767
+14,15d8
+< 77b960532185da8343f8842b2d8ce0cb8c4d2c39d6b1a47d7a80087eca43f0c5
+< 78160267276ba99600ed2fc78183ceb3a9fa1071d440188ee19f000578a78988
+21d13
+< 941a5cb91b9bf3b2b28c7b5d3c24dbaa8ff59be0de0ab03473c30ba59ba5245d
+31,32d22
+< d556d408030489e79b817689a03163e116ce4d389c96fa357301c65b2d7e069c
+< d65b662a1313ca8a098e3f886532cb844b7276ce79b6a34452c2fcd77f7c42ef
+35d24
+< e4803adf331aeaf4a4c0ae33e72c090fb849fcb4f0a81a36de0b5203660922a2
+38d26
+< f5c636b27b215583273cd25095f770680f821028d724fc78eac5f6dfdc857b1f
+44d31
+< k3d-mini-nortelog-images
+
+$ time make cluster secret deploy test
+[...]
+Cluster 'mini-nortelog' created successfully!
+namespace/mini-nortelog created
+secret/postgres-credentials created
+[...]
+deployment.apps/postgres created
+[...]
+OK  web.nortelog.localhost
+OK  envios.nortelog.localhost
+OK  adminer.nortelog.localhost
+make cluster secret deploy test  1,76s user 0,64s system 4% cpu 59,189 total
+
+$ kubectl -n mini-nortelog get pods -o wide
+postgres-8dc5866d4-hndss   1/1   Running   0   44s   10.42.2.6   k3d-mini-nortelog-agent-1
+[...]
+
+$ kubectl -n mini-nortelog get pvc
+NAME            STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS
+postgres-data   Bound    pvc-aa7dd2d0-ccfa-4596-a254-e05b3e178f57   1Gi        RWO            local-path
+
+$ kubectl -n mini-nortelog exec deploy/postgres -- sh -c '... SELECT * FROM envios;'
+ERROR:  relation "envios" does not exist
+LINE 1: SELECT * FROM envios;
+```
+
+**Resultado:** los datos **no** sobreviven.
+
+**Explicación:** al destruir el clúster se borran los contenedores de los nodos
+y, con ellos, sus 12 volúmenes anónimos de Docker (4 por nodo), además del
+volumen de imágenes. El `diff` muestra que entre ellos está
+`f5c636b2...`, el volumen de `server-0` que contenía la carpeta del PVC. El log
+de k3d solo menciona un volumen asociado, así que no se ha comprobado qué
+mecanismo elimina los anónimos; lo observado es que desaparecen. El
+resto de volúmenes del equipo (56) no se tocaron. El clúster nuevo crea un PV
+distinto (`pvc-aa7dd2d0-...` en vez de `pvc-74006cc2-...`) con una carpeta
+vacía, y PostgreSQL arranca con una base de datos nueva. Además, la política
+de reclamación del PV es `Delete`, así que borrar solo el PVC también
+eliminaría los datos (no se ha probado). El Pod de PostgreSQL quedó ahora en
+`agent-1` y no en `server-0`, porque `local-path` crea el disco en el nodo
+donde arranca por primera vez el Pod que lo usa.
+
+### Conclusión de la prueba 6
+
+| Nivel | Qué se destruye | ¿Sobreviven los datos? |
+|---|---|---|
+| a) Borrar el Pod | Solo el Pod | Sí |
+| b) `make stop` / `make start` | Nada; los nodos se paran y vuelven | Sí |
+| c) `make destroy` | Contenedores de los nodos y sus volúmenes | **No** |
+
+Respuesta a la pista del enunciado: con `local-path` los datos viven en una
+carpeta **dentro del nodo**, y como los nodos son contenedores de Docker, esa
+carpeta está en un volumen del contenedor. Sobrevive mientras el contenedor del
+nodo exista, y desaparece con él. No hay replicación ni almacenamiento externo
+al clúster. Para conservar los datos tras destruir el clúster haría falta un
+mecanismo ajeno a él: una copia de seguridad (`pg_dump`) o una carpeta del
+equipo montada en los nodos. No se ha implementado ninguna de las dos.
+
+## Prueba 7: reconstrucción total
+
+Desde un clúster borrado hasta las tres URLs funcionando: **59,189 s** con
+`time make cluster secret deploy test`, sin importar imágenes antes (`make
+images` no se había ejecutado) y con el DNS de los nodos funcionando.
