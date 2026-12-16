@@ -1,7 +1,10 @@
 CLUSTER := mini-nortelog
 NAMESPACE := mini-nortelog
 ENV_FILE ?= .env
-IMAGES := $(shell grep -rhE '^\s+image:' k8s | awk '{print $$2}' | sort -u)
+PLATFORM ?= linux/$(shell docker version -f '{{.Server.Arch}}')
+# Imagen de Traefik que incluye la versión de K3s fijada en k3d/cluster.yaml
+TRAEFIK_IMAGE := rancher/mirrored-library-traefik:3.6.13
+IMAGES := $(shell grep -rhE '^\s+image:' k8s | awk '{print $$2}' | sort -u) $(TRAEFIK_IMAGE)
 
 .PHONY: cluster secret deploy test images stop start destroy
 
@@ -28,9 +31,11 @@ test: ## Comprueba que las 3 URLs responden
 			&& echo "OK  $$h.nortelog.localhost" || exit 1; \
 	done
 
-images: ## Descarga las imágenes y las importa al clúster
-	@for i in $(IMAGES); do docker pull $$i; done
-	k3d image import $(IMAGES) --cluster $(CLUSTER)
+images: ## Descarga las imágenes y las importa a todos los nodos
+	@for i in $(IMAGES); do docker pull --platform $(PLATFORM) $$i || exit 1; done
+	docker save --platform $(PLATFORM) $(IMAGES) -o /tmp/$(CLUSTER)-images.tar
+	k3d image import /tmp/$(CLUSTER)-images.tar --cluster $(CLUSTER)
+	@rm -f /tmp/$(CLUSTER)-images.tar
 
 stop: ## Para el clúster sin borrarlo
 	k3d cluster stop $(CLUSTER)
