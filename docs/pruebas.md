@@ -330,3 +330,208 @@ prueba, la que aparece arriba, ya fue limpia.
 **Conclusión:** este problema es la razón de ser del objetivo `make images`:
 importar las imágenes al clúster permite desplegar aunque los nodos no
 lleguen a Docker Hub.
+
+## Prueba 5: caída de un nodo
+
+**Objetivo:** parar el nodo `k3d-mini-nortelog-agent-1` y observar qué sigue
+respondiendo, qué se recupera solo y cuánto tarda, y volver a arrancarlo.
+
+**Estado de partida.** El nodo `agent-1` aloja un Pod de `web`, uno de `envios`,
+`adminer` y **Traefik** (una sola réplica), que es la entrada de las tres URLs.
+`postgres` y su disco están en `server-0`. Para medir, un bucle consulta cada
+2 segundos las tres URLs y guarda la hora y el código HTTP (`200` responde,
+`000` no hay respuesta):
+
+```bash
+while true; do
+  printf '%s ' "$(date +%T)"
+  for h in web envios adminer; do
+    printf '%s=%s ' $h "$(curl -s -o /dev/null -m 2 -w '%{http_code}' -H "Host: $h.nortelog.localhost" http://localhost:8080)"
+  done
+  echo
+  sleep 2
+done | tee /tmp/prueba5.txt
+```
+
+### Intento 1: nodo parado 41 segundos
+
+```bash
+date +%T
+k3d node stop k3d-mini-nortelog-agent-1
+date +%T
+# ... unos segundos después ...
+date +%T
+k3d node start k3d-mini-nortelog-agent-1
+date +%T
+```
+
+```
+12:47:57        (node stop)
+12:47:55 web=200 envios=200 adminer=200
+12:47:58 web=000 envios=000 adminer=000
+[...]
+12:48:38        (node start)
+12:48:51 web=000 envios=000 adminer=000
+12:48:53 web=200 envios=200 adminer=200
+```
+
+Las tres URLs dejaron de responder **un segundo** después de parar el nodo y
+volvieron unos 14 segundos después de arrancarlo. En total, unos 55 segundos
+sin servicio. Los Pods se reiniciaron en su sitio (columna `RESTARTS`) en lugar
+de recrearse en otro nodo: Kubernetes aún no había dado el nodo por perdido.
+
+### Intento 2: nodo parado hasta que Kubernetes reacciona (sin recuperación)
+
+La hora del `stop` no se imprimió; se deduce de que el último `200` fue a las
+12:53:22 y el primer `000` a las 12:53:24.
+
+```
+12:53:22 web=200 envios=200 adminer=200
+12:53:24 web=000 envios=000 adminer=000
+[...]
+13:05:25 web=000 envios=000 adminer=000
+```
+
+A los pocos minutos, `kubectl get nodes` mostraba el nodo parado en
+`NotReady`, y los Pods de ese nodo seguían figurando como `Running`: es el
+último estado que Kubernetes conoce, hasta que vence el plazo de tolerancia
+(300 s, visible en las `Tolerations` de los Pods). Hacia las 12:59:10, unos
+5 min 47 s después, los Pods se evictaron y se crearon otros en nodos vivos.
+Los de `web`, `envios` y `adminer` arrancaron. **Traefik no**:
+
+```
+$ kubectl -n mini-nortelog get pods ... ; kubectl -n kube-system get pods -o wide
+traefik-9bcdbbd9-pv482   0/1   ImagePullBackOff   0   3m21s   10.42.1.29   k3d-mini-nortelog-server-0
+traefik-9bcdbbd9-vhkvz   1/1   Terminating        12 (13m ago)   5d22h   10.42.2.73   k3d-mini-nortelog-agent-1
+
+$ kubectl -n kube-system describe pod traefik-9bcdbbd9-pv482 | tail -4
+Warning  Failed  ...  Failed to pull image "rancher/mirrored-library-traefik:3.6.13": [...] dial tcp: lookup registry-1.docker.io: Try again
+Warning  Failed  ...  Error: ImagePullBackOff
+```
+
+La causa fue que el nodo `server-0`, donde cayó el Pod nuevo, no podía
+resolver nombres de dominio, mientras los otros dos nodos sí:
+
+```
+$ docker exec k3d-mini-nortelog-server-0 nslookup registry-1.docker.io
+** server can't find registry-1.docker.io: SERVFAIL
+
+$ docker exec k3d-mini-nortelog-server-0 tail -4 /etc/resolv.conf
+# ExtServers: [...]  -> aparecía "NO EXTERNAL NAMESERVERS DEFINED"
+$ docker exec k3d-mini-nortelog-agent-0 tail -4 /etc/resolv.conf
+# ExtServers: [host(10.244.118.202)]
+```
+
+Sin DNS, ese nodo no podía descargar la imagen de Traefik (solo la tenía
+`agent-1`, donde se instaló). **Las tres URLs siguieron en `000` más de
+12 minutos.** Arrancar `agent-1` hacia las 13:07:40 (hora deducida) no lo
+arregló: el Pod atascado estaba en `server-0`, no en `agent-1`. Se intentó
+descargar la imagen en el equipo para importarla a los nodos, pero la
+descarga se cortó y no llegó a hacerse la importación. El intento se cerró
+**reiniciando el clúster**, tras lo cual el DNS de `server-0` funcionaba:
+
+```
+$ for n in server-0 agent-0 agent-1; do docker exec k3d-mini-nortelog-$n nslookup registry-1.docker.io | tail -3; done
+== server-0
+Name:	registry-1.docker.io
+Address: 54.84.91.205
+[...]
+$ docker exec k3d-mini-nortelog-server-0 tail -4 /etc/resolv.conf
+# ExtServers: [host(10.244.118.202)]
+```
+
+No se ha comprobado por qué `server-0` había quedado sin servidor DNS. Una
+hipótesis, sin confirmar, es que Docker fija esa configuración al arrancar
+cada contenedor y `server-0` arrancó en un momento en que el equipo no tenía
+DNS. Como se reinició el clúster entero, solo se puede afirmar que
+parar y arrancar el clúster lo resolvió.
+
+### Intento 3: nodo parado hasta la recuperación automática (con DNS correcto)
+
+```bash
+k3d node stop k3d-mini-nortelog-agent-1   # hora deducida: ~13:53:02
+# ... se espera sin intervenir ...
+date +%T
+k3d node start k3d-mini-nortelog-agent-1
+date +%T
+```
+
+```
+13:52:45 web=200 envios=200 adminer=200
+13:52:48 web=200 envios=200 adminer=200
+13:52:50 web=200 envios=200 adminer=200
+13:53:03 web=000 envios=000 adminer=000
+[...]
+14:01:11 web=000 envios=000 adminer=000
+14:01:13 web=000 envios=200 adminer=200
+14:01:18 web=200 envios=200 adminer=200
+[...]
+14:01:26 web=200 envios=200 adminer=200
+14:01:28 web=000 envios=200 adminer=200
+14:01:33 web=200 envios=200 adminer=200
+[...]
+14:01:41 web=200 envios=200 adminer=200
+
+14:03:12
+INFO[0000] Starting node 'k3d-mini-nortelog-agent-1'
+14:03:13
+```
+
+```
+$ kubectl get nodes
+NAME                         STATUS   ROLES           AGE   VERSION
+k3d-mini-nortelog-agent-0    Ready    <none>          6d    v1.35.5+k3s1
+k3d-mini-nortelog-agent-1    Ready    <none>          6d    v1.35.5+k3s1
+k3d-mini-nortelog-server-0   Ready    control-plane   6d    v1.35.5+k3s1
+
+$ kubectl -n mini-nortelog get pods -o wide
+NAME                       READY   STATUS    RESTARTS      AGE     IP           NODE
+adminer-88799547f-nqqfn    1/1     Running   0             4m32s   10.42.1.32   k3d-mini-nortelog-server-0
+envios-746cff867d-6zwcn    1/1     Running   1 (14m ago)   87m     10.42.0.81   k3d-mini-nortelog-agent-0
+envios-746cff867d-sjggg    1/1     Running   1 (14m ago)   64m     10.42.0.83   k3d-mini-nortelog-agent-0
+envios-746cff867d-v56rc    1/1     Running   0             4m32s   10.42.1.33   k3d-mini-nortelog-server-0
+postgres-8dc5866d4-db99s   1/1     Running   0             14m     10.42.1.30   k3d-mini-nortelog-server-0
+web-86d76768d7-czf6s       1/1     Running   0             4m32s   10.42.1.35   k3d-mini-nortelog-server-0
+web-86d76768d7-x5tnw       1/1     Running   4 (14m ago)   40h     10.42.0.82   k3d-mini-nortelog-agent-0
+
+$ kubectl -n kube-system get pods -o wide | grep traefik
+traefik-9bcdbbd9-8mp2c   1/1   Running   0   4m36s   10.42.1.34   k3d-mini-nortelog-server-0
+[...]
+```
+
+### Resultado
+
+| Servicio | Qué ocurrió | Tiempo |
+|---|---|---|
+| Entrada (Traefik) | Cayó con el nodo y se recreó en `server-0` | Corte de unos 8 min 10 s |
+| `envios` | 2 de 3 Pods seguían vivos; sin entrada, no se podía llegar a ellos. Se recreó el tercero | Igual |
+| `adminer` | Se recreó en `server-0` | Igual |
+| `web` | Se recreó el Pod perdido; volvió 5 s después que las otras dos URLs | 8 min 15 s |
+| `postgres` | No estaba en el nodo parado y no se vio afectado | Sin corte |
+
+El corte tiene dos partes. Unos **5 min 38 s** se deben a que Kubernetes espera
+unos 300 s antes de dar un nodo por perdido y evictar sus Pods (hora de
+evicción deducida de la edad de los Pods nuevos, ~13:58:40). Los otros
+**2 min 33 s** corresponden al Pod nuevo de Traefik hasta que respondió; no se
+midió cuánto de ese tiempo fue descarga de la imagen. Al arrancar de nuevo
+`agent-1`, **ningún Pod volvió a él**: Kubernetes no recoloca Pods en un nodo
+que se reincorpora, y los Pods nuevos siguieron en `server-0`. El único Pod que
+se reinició en `agent-1` fue `svclb-traefik`, que pertenece al nodo.
+
+### Explicación y conclusiones
+
+1. Parar `agent-1` cortó las **tres URLs a la vez**, aunque los Pods de `web` y
+   `envios` tenían réplicas en otros nodos. Todas pasan por Traefik, que en
+   este clúster tiene **una sola réplica** y estaba en ese nodo. Es un punto
+   único de fallo.
+2. Kubernetes recupera los Pods solo, pero **no de inmediato**: por defecto
+   espera unos 300 s antes de evictarlos.
+3. Que un Pod pueda arrancar en otro nodo depende de que ese nodo tenga la
+   imagen o pueda descargarla. En el intento 2, un nodo sin DNS dejó a Traefik
+   en `ImagePullBackOff` y el servicio no se recuperó. Esto es lo que justifica
+   el objetivo `make images`: cargar las imágenes en el clúster evita depender
+   de Docker Hub desde cada nodo. Falta probar que también funciona para la
+   imagen de Traefik (`rancher/mirrored-library-traefik:3.6.13`), que no
+   aparece en nuestros manifiestos porque la gestiona K3s.
+4. Un solo `server` implica un solo plano de control: si cae ese nodo, el
+   clúster no puede reaccionar. No se ha probado.
